@@ -1,11 +1,197 @@
 import express from "express";
 import connection from "../conection";
 import crypto from "crypto";
+import jwt from "jsonwebtoken";
 import { verifyTokenAndTenant, verifySuperAdmin } from "../middlewares/authMiddleware";
-import { firmaValida } from "../services/wompiEventos";
+import {
+  firmaValida,
+  calcularFirmaIntegridadSaas,
+  esLlavePublicaWompiValida,
+  obtenerPlanPorCodigo,
+  construirReferenciaSaas,
+  parsearReferencia,
+  LLAVE_WOMPI_EJEMPLO,
+} from "../services/wompiEventos";
 import { registrarPagoAprobado, activarManual } from "../services/pagosSaasService";
 
 const router = express.Router();
+
+interface UsuarioJwtOpcional {
+  empresa_id: number;
+  role: string;
+}
+
+function extraerUsuarioJwtOpcional(req: any): UsuarioJwtOpcional | null {
+  const authHeader = req.headers?.authorization;
+  if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ") || !process.env.JWT_SECRET) {
+    return null;
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  try {
+    const decoded: any = jwt.verify(token, process.env.JWT_SECRET);
+    const empId = Number(decoded?.empresa_id);
+    return {
+      empresa_id: Number.isSafeInteger(empId) && empId > 0 ? empId : 0,
+      role: String(decoded?.role || ""),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolverEmpresaObjetivo(req: any, empresaIdSolicitada: unknown): number | null {
+  const usuario = extraerUsuarioJwtOpcional(req);
+  // Si hay sesión autenticada de una empresa (no superadmin), el JWT es la única fuente de verdad.
+  if (usuario && usuario.role !== "superadmin") {
+    return usuario.empresa_id > 0 ? usuario.empresa_id : null;
+  }
+
+  const raw = Number(empresaIdSolicitada);
+  if (Number.isSafeInteger(raw) && raw > 0 && raw <= 999999999) {
+    return raw;
+  }
+
+  // Solo si es superadmin y no especificó otra empresa, usa su propia empresa_id válida.
+  if (usuario && usuario.role === "superadmin" && usuario.empresa_id > 0) {
+    return usuario.empresa_id;
+  }
+
+  return null;
+}
+
+function inferirCodigoPlanDesdeReferencia(referencia: unknown): string | null {
+  const parsed = parsearReferencia(referencia);
+  if (!parsed) return null;
+  if (parsed.esTienda) {
+    const dias = parsed.diasDeclarados || 30;
+    return `TIENDA_${dias}`;
+  }
+  const dias = parsed.diasDeclarados || 30;
+  if (parsed.incluyeTienda && parsed.feDeclarada) return `${dias}_TIENDA_FE`;
+  if (parsed.incluyeTienda) return `${dias}_TIENDA`;
+  if (parsed.feDeclarada) return `${dias}_FE`;
+  return String(dias);
+}
+
+// Información pública/autenticada de estado de checkout para la empresa que va a pagar (sin exponer secretos).
+router.get("/checkout-info", async (req: any, res: any) => {
+  try {
+    const empresaId = resolverEmpresaObjetivo(req, req.query?.empresa_id);
+    const [cfg]: any = await connection.promise().query(
+      "SELECT wompi_public_key, wompi_integrity_secret FROM plataforma_config WHERE id = 1"
+    );
+    const config = cfg[0] || {};
+    const publicKey = String(config.wompi_public_key || "").trim();
+    const integritySecret = String(config.wompi_integrity_secret || "").trim();
+    const wompiConfigurado = esLlavePublicaWompiValida(publicKey) && integritySecret.length > 0;
+    const ambiente = publicKey.startsWith("pub_prod_") ? "produccion" : publicKey.startsWith("pub_test_") ? "sandbox" : null;
+
+    let empresaNombre: string | null = null;
+    let empresaValida = false;
+    if (empresaId) {
+      const [emp]: any = await connection.promise().query(
+        "SELECT id, nombre_comercial FROM empresas_suscritas WHERE id = ?",
+        [empresaId]
+      );
+      if (emp.length === 1) {
+        empresaValida = true;
+        empresaNombre = emp[0].nombre_comercial || `Empresa #${empresaId}`;
+      }
+    }
+
+    return res.json({
+      wompiConfigurado,
+      ambiente,
+      empresaId: empresaValida ? empresaId : null,
+      empresaNombre,
+    });
+  } catch (err) {
+    console.error("[WOMPI] Error consultando checkout-info:", err);
+    return res.status(500).json({ error: "Error consultando configuración de pagos." });
+  }
+});
+
+// Inicializa y firma un pago de suscripción SaaS para una empresa específica (aislamiento multi-empresa).
+// Genera la referencia oficial y la firma de integridad SHA-256 en el servidor sin exponer secretos al cliente.
+router.post("/checkout-wompi", async (req: any, res: any) => {
+  try {
+    const empresaId = resolverEmpresaObjetivo(req, req.body?.empresa_id ?? req.body?.empresaId);
+    if (!empresaId) {
+      return res.status(400).json({
+        error: "No se pudo identificar tu empresa para generar el pago. Inicia sesión o accede desde el enlace de renovación de tu empresa.",
+      });
+    }
+
+    const [emp]: any = await connection.promise().query(
+      "SELECT id, nombre_comercial FROM empresas_suscritas WHERE id = ?",
+      [empresaId]
+    );
+    if (emp.length !== 1) {
+      return res.status(404).json({
+        error: `La empresa #${empresaId} no existe en el sistema.`,
+      });
+    }
+
+    const [cfg]: any = await connection.promise().query(
+      "SELECT wompi_public_key, wompi_integrity_secret, precio_mes_centavos, precio_semestre_centavos, precio_anio_centavos FROM plataforma_config WHERE id = 1"
+    );
+    const config = cfg[0] || {};
+    const publicKey = String(config.wompi_public_key || "").trim();
+    const integritySecret = String(config.wompi_integrity_secret || "").trim();
+
+    if (!esLlavePublicaWompiValida(publicKey) || !integritySecret) {
+      return res.status(503).json({
+        error:
+          publicKey === LLAVE_WOMPI_EJEMPLO
+            ? "La pasarela Wompi tiene configurada una llave de ejemplo inválida. El Super Administrador debe configurar la Llave Pública real y el Secreto de Integridad en Configuración Maestra Wompi."
+            : "La pasarela Wompi aún no está configurada. El Super Administrador debe guardar la Llave Pública (pub_test_... o pub_prod_...) y el Secreto de Integridad en Configuración Maestra Wompi.",
+      });
+    }
+
+    const planCode =
+      req.body?.planCode ??
+      req.body?.plan_code ??
+      inferirCodigoPlanDesdeReferencia(req.body?.reference);
+
+    const plan = obtenerPlanPorCodigo(planCode, {
+      mes: Number(config.precio_mes_centavos),
+      semestre: Number(config.precio_semestre_centavos),
+      anio: Number(config.precio_anio_centavos),
+    });
+
+    if (!plan) {
+      return res.status(400).json({ error: "Plan de suscripción no válido." });
+    }
+
+    const reference = construirReferenciaSaas(plan, empresaId);
+    const currency = "COP";
+    const signatureIntegrity = calcularFirmaIntegridadSaas(
+      reference,
+      plan.montoCentavos,
+      currency,
+      integritySecret
+    );
+
+    return res.json({
+      publicKey,
+      reference,
+      amountInCents: plan.montoCentavos,
+      currency,
+      signatureIntegrity,
+      empresaId,
+      empresaNombre: emp[0].nombre_comercial || `Empresa #${empresaId}`,
+      plan: {
+        codigo: plan.codigo,
+        dias: plan.dias,
+        descripcion: plan.descripcion,
+      },
+    });
+  } catch (err) {
+    console.error("[WOMPI] Error preparando checkout SaaS:", err);
+    return res.status(500).json({ error: "Error preparando el botón de pago Wompi." });
+  }
+});
 
 // NOTA: Wompi requiere un endpoint público para mandar el Evento (No requiere Token JWT local).
 // La autenticidad se garantiza verificando la firma del evento con el "secreto de eventos" configurado
@@ -201,25 +387,45 @@ router.post("/superadmin/config", verifySuperAdmin, (req: any, res: any) => {
     precio_anio_centavos
   } = req.body;
 
+  const publicKeyLimpia = String(wompi_public_key || "").trim();
+  const privateKeyLimpia = String(wompi_private_key || "").trim();
+  const integrityLimpia = String(wompi_integrity_secret || "").trim();
+  const eventSecretLimpia = String(wompi_event_secret || "").trim();
+
+  if (publicKeyLimpia === LLAVE_WOMPI_EJEMPLO) {
+    return res.status(400).json({
+      error: "La llave pública ingresada corresponde a una llave de ejemplo inválida. Usa tu llave real pub_test_... o pub_prod_... de Wompi.",
+    });
+  }
+
   const query = `
-    UPDATE plataforma_config 
-    SET wompi_public_key = ?, 
-        wompi_private_key = ?, 
-        wompi_integrity_secret = ?, 
-        wompi_event_secret = ?,
-        precio_mes_centavos = ?,
-        precio_semestre_centavos = ?,
-        precio_anio_centavos = ?
-    WHERE id = 1
+    INSERT INTO plataforma_config (
+      id,
+      wompi_public_key,
+      wompi_private_key,
+      wompi_integrity_secret,
+      wompi_event_secret,
+      precio_mes_centavos,
+      precio_semestre_centavos,
+      precio_anio_centavos
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE
+      wompi_public_key = VALUES(wompi_public_key),
+      wompi_private_key = VALUES(wompi_private_key),
+      wompi_integrity_secret = VALUES(wompi_integrity_secret),
+      wompi_event_secret = VALUES(wompi_event_secret),
+      precio_mes_centavos = VALUES(precio_mes_centavos),
+      precio_semestre_centavos = VALUES(precio_semestre_centavos),
+      precio_anio_centavos = VALUES(precio_anio_centavos)
   `;
   const params = [
-    wompi_public_key || '', 
-    wompi_private_key || '', 
-    wompi_integrity_secret || '', 
-    wompi_event_secret || '',
-    precio_mes_centavos || 7000000,
-    precio_semestre_centavos || 37800000,
-    precio_anio_centavos || 67200000
+    publicKeyLimpia,
+    privateKeyLimpia,
+    integrityLimpia,
+    eventSecretLimpia,
+    Number(precio_mes_centavos) > 0 ? Number(precio_mes_centavos) : 7000000,
+    Number(precio_semestre_centavos) > 0 ? Number(precio_semestre_centavos) : 37800000,
+    Number(precio_anio_centavos) > 0 ? Number(precio_anio_centavos) : 67200000,
   ];
 
   connection.query(query, params, (err: any) => {

@@ -568,5 +568,122 @@ router.get("/categorias", async (req: any, res: any) => {
   }
 });
 
+// Registro rápido de producto para Venta Rápida desde POS (requiere permiso de venta)
+router.post("/venta-rapida", verifyPermission("venta"), async (req: any, res: any) => {
+  const empresa_id = req.user.empresa_id;
+  const { referencia, nombre, descripcion, precio_venta, categoria, cantidad, precio_compra } = req.body || {};
+
+  const nombreFinal = String(nombre || descripcion || "").trim();
+  if (!nombreFinal) {
+    return res.status(400).json({ error: "La descripción o nombre del producto es obligatorio." });
+  }
+
+  const precioVentaNum = Number(precio_venta);
+  if (!Number.isFinite(precioVentaNum) || precioVentaNum <= 0) {
+    return res.status(400).json({ error: "El precio de venta debe ser un valor mayor a cero." });
+  }
+
+  const cantNum = cantidad !== undefined && cantidad !== "" ? parseInt(String(cantidad), 10) : 1;
+  if (!Number.isFinite(cantNum) || cantNum < 1) {
+    return res.status(400).json({ error: "La cantidad a vender debe ser al menos 1." });
+  }
+
+  const precioCompraNum = precio_compra !== undefined && precio_compra !== "" && Number.isFinite(Number(precio_compra)) && Number(precio_compra) >= 0
+    ? Number(precio_compra)
+    : 0;
+  const porcentajeGanancia = precioCompraNum > 0
+    ? Math.round(((precioVentaNum - precioCompraNum) / precioCompraNum) * 10000) / 100
+    : 0;
+  const categoriaFinal = String(categoria || "").trim() || "Venta Rápida";
+
+  const promiseDb = connection.promise();
+  const conn = await promiseDb.getConnection();
+
+  try {
+    await conn.beginTransaction();
+
+    let refFinal = String(referencia || "").trim();
+    if (refFinal) {
+      const [existing]: any = await conn.query(
+        "SELECT id, referencia, nombre, categoria, cantidad, precio_compra, precio_venta, es_servicio, permitir_venta_negativa, iva_porcentaje FROM productos WHERE empresa_id = ? AND referencia = ? LIMIT 1",
+        [empresa_id, refFinal]
+      );
+      if (existing.length > 0) {
+        await conn.rollback();
+        return res.status(409).json({
+          error: `Ya existe un producto con la referencia "${refFinal}" (${existing[0].nombre}).`,
+          existingProduct: existing[0]
+        });
+      }
+    } else {
+      // Autogenerar referencia única VR-XXXXXX
+      let intentos = 0;
+      while (intentos < 5) {
+        const sufijo = `${Date.now().toString().slice(-5)}${Math.floor(10 + Math.random() * 89)}`;
+        const candidata = `VR-${sufijo}`;
+        const [dup]: any = await conn.query(
+          "SELECT id FROM productos WHERE empresa_id = ? AND referencia = ? LIMIT 1",
+          [empresa_id, candidata]
+        );
+        if (dup.length === 0) {
+          refFinal = candidata;
+          break;
+        }
+        intentos++;
+      }
+      if (!refFinal) {
+        refFinal = `VR-${Date.now()}`;
+      }
+    }
+
+    const [result]: any = await conn.query(
+      `INSERT INTO productos (empresa_id, referencia, nombre, categoria, cantidad, precio_compra, porcentaje_ganancia, precio_venta, es_servicio, permitir_venta_negativa, iva_porcentaje, fecha_vencimiento)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0, NULL)`,
+      [empresa_id, refFinal, nombreFinal, categoriaFinal, cantNum, precioCompraNum, porcentajeGanancia, precioVentaNum]
+    );
+
+    const newId = result.insertId;
+
+    // Registrar entrada inicial en Kardex igual a la cantidad a vender (al cobrar -N queda en 0)
+    await conn.query(
+      `INSERT INTO kardex (producto_id, empresa_id, tipo_movimiento, cantidad_antes, cantidad_modificada, cantidad_despues, motivo, usuario_nombre, referencia)
+       VALUES (?, ?, 'ENTRADA', 0, ?, ?, 'Registro rápido desde POS (Venta Rápida)', ?, ?)`,
+      [newId, empresa_id, cantNum, cantNum, req.user.username || 'Cajero', refFinal]
+    );
+
+    await conn.commit();
+
+    const productoCreado = {
+      id: newId,
+      empresa_id,
+      referencia: refFinal,
+      nombre: nombreFinal,
+      categoria: categoriaFinal,
+      cantidad: cantNum,
+      precio_compra: precioCompraNum,
+      porcentaje_ganancia: porcentajeGanancia,
+      precio_venta: precioVentaNum,
+      es_servicio: 0,
+      permitir_venta_negativa: 1,
+      iva_porcentaje: 0
+    };
+
+    if (req.io) {
+      req.io.to(`empresa_${empresa_id}`).emit('product_updated', productoCreado);
+    }
+
+    res.status(201).json({
+      success: true,
+      producto: productoCreado
+    });
+  } catch (err: any) {
+    await conn.rollback();
+    console.error("Error en registro rápido de producto (venta-rapida):", err);
+    res.status(500).json({ error: err.message || "Error al registrar el producto rápido." });
+  } finally {
+    conn.release();
+  }
+});
+
 export default router;
 

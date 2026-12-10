@@ -23,6 +23,46 @@ const SQL_EXTENDER_SUSCRIPCION = `
          END
    WHERE id = ?`;
 
+async function extenderTiendaOnline(conn: any, empresaId: number, dias: number, pago: PagoAprobado) {
+  const [tiendaRow]: any = await conn.query(
+    "SELECT id FROM tiendas WHERE empresa_id = ?",
+    [empresaId]
+  );
+  if (tiendaRow.length === 0) {
+    await conn.query(
+      "INSERT INTO tiendas (empresa_id, slug, nombre, estado) VALUES (?, CONCAT('tienda-', ?), CONCAT('Tienda ', ?), 'borrador')",
+      [empresaId, empresaId, empresaId]
+    );
+  }
+
+  // Obtener última fecha de vencimiento vigente
+  const [ultContrato]: any = await conn.query(
+    "SELECT vence_en FROM tienda_contrataciones WHERE empresa_id = ? AND estado = 'vigente' ORDER BY vence_en DESC LIMIT 1 FOR UPDATE",
+    [empresaId]
+  );
+
+  let venceEnStr: string;
+  if (ultContrato.length > 0 && new Date(ultContrato[0].vence_en) >= new Date()) {
+    const [calcDate]: any = await conn.query("SELECT DATE_ADD(?, INTERVAL ? DAY) as nueva_fecha", [ultContrato[0].vence_en, dias]);
+    venceEnStr = calcDate[0].nueva_fecha;
+  } else {
+    const [calcDate]: any = await conn.query("SELECT DATE_ADD(CURRENT_DATE(), INTERVAL ? DAY) as nueva_fecha", [dias]);
+    venceEnStr = calcDate[0].nueva_fecha;
+  }
+
+  await conn.query(
+    `INSERT INTO tienda_contrataciones (empresa_id, desde, vence_en, estado, origen, referencia, monto_centavos)
+     VALUES (?, CURRENT_DATE(), ?, 'vigente', 'suscripcion', ?, ?)`,
+    [empresaId, venceEnStr, String(pago.referencia ?? "").slice(0, 100), pago.montoCentavos]
+  );
+
+  await conn.query(
+    `INSERT INTO tienda_auditoria (empresa_id, entidad, accion, actor_tipo, actor_id, detalle)
+     VALUES (?, 'contratacion', 'pago_suscripcion_wompi', 'wompi', NULL, ?)`,
+    [empresaId, JSON.stringify({ dias, montoCentavos: pago.montoCentavos, transaccionId: pago.eventoId })]
+  );
+}
+
 /**
  * Registra un pago aprobado y extiende la suscripción exactamente una vez.
  *
@@ -46,6 +86,7 @@ export async function registrarPagoAprobado(
     const ref = parsearReferencia(pago.referencia);
     let empresaId: number | null = ref ? ref.empresaId : null;
     let dias: number | null = null;
+    let activarTiendaConPos = false;
     let estado: "aplicado" | "conciliar" = "aplicado";
     let motivo: string | null = null;
 
@@ -63,13 +104,22 @@ export async function registrarPagoAprobado(
         dias = planTienda.dias;
       }
     } else {
-      const plan = resolverPlan(pago.montoCentavos, precios);
+      const plan = resolverPlan(pago.montoCentavos, precios, {
+        feDeclarada: ref.feDeclarada,
+        incluyeTienda: Boolean(ref.incluyeTienda),
+      });
       if (!plan) {
         estado = "conciliar"; motivo = "importe no corresponde a ningún plan";
-      } else if (ref.diasDeclarados !== null && (ref.diasDeclarados !== plan.dias || ref.feDeclarada !== plan.fe)) {
+      } else if (
+        ref.diasDeclarados !== null &&
+        (ref.diasDeclarados !== plan.dias ||
+          ref.feDeclarada !== plan.fe ||
+          Boolean(ref.incluyeTienda) !== Boolean(plan.tienda))
+      ) {
         estado = "conciliar"; motivo = "la referencia contradice el importe pagado";
       } else {
         dias = plan.dias;
+        activarTiendaConPos = Boolean(plan.tienda);
       }
     }
 
@@ -105,52 +155,21 @@ export async function registrarPagoAprobado(
     }
 
     if (ref?.esTienda) {
-      // Extensión / Contratación de Tienda Online ($70.000 COP / mes)
-      const [tiendaRow]: any = await conn.query(
-        "SELECT id FROM tiendas WHERE empresa_id = ?",
-        [empresaId]
-      );
-      if (tiendaRow.length === 0) {
-        await conn.query(
-          "INSERT INTO tiendas (empresa_id, slug, nombre, estado) VALUES (?, CONCAT('tienda-', ?), CONCAT('Tienda ', ?), 'borrador')",
-          [empresaId, empresaId, empresaId]
-        );
-      }
-
-      // Obtener última fecha de vencimiento vigente
-      const [ultContrato]: any = await conn.query(
-        "SELECT vence_en FROM tienda_contrataciones WHERE empresa_id = ? AND estado = 'vigente' ORDER BY vence_en DESC LIMIT 1 FOR UPDATE",
-        [empresaId]
-      );
-
-      let venceEnStr: string;
-      if (ultContrato.length > 0 && new Date(ultContrato[0].vence_en) >= new Date()) {
-        const [calcDate]: any = await conn.query("SELECT DATE_ADD(?, INTERVAL ? DAY) as nueva_fecha", [ultContrato[0].vence_en, dias]);
-        venceEnStr = calcDate[0].nueva_fecha;
-      } else {
-        const [calcDate]: any = await conn.query("SELECT DATE_ADD(CURRENT_DATE(), INTERVAL ? DAY) as nueva_fecha", [dias]);
-        venceEnStr = calcDate[0].nueva_fecha;
-      }
-
-      await conn.query(
-        `INSERT INTO tienda_contrataciones (empresa_id, desde, vence_en, estado, origen, referencia, monto_centavos)
-         VALUES (?, CURRENT_DATE(), ?, 'vigente', 'suscripcion', ?, ?)`,
-        [empresaId, venceEnStr, String(pago.referencia ?? "").slice(0, 100), pago.montoCentavos]
-      );
-
-      await conn.query(
-        `INSERT INTO tienda_auditoria (empresa_id, entidad, accion, actor_tipo, actor_id, detalle)
-         VALUES (?, 'contratacion', 'pago_suscripcion_wompi', 'wompi', NULL, ?)`,
-        [empresaId, JSON.stringify({ dias, montoCentavos: pago.montoCentavos, transaccionId: pago.eventoId })]
-      );
+      // Extensión / Contratación solo complemento Tienda Online ($70.000 COP / mes)
+      await extenderTiendaOnline(conn, empresaId, dias, pago);
     } else {
-      // Flujo Suscripción POS Estándar
+      // Flujo Suscripción POS (Estándar, FE, Paquete Tienda o Paquete Tienda + FE)
       await conn.query(
         "INSERT INTO pagos_suscripcion (empresa_id, wompi_transaction_id, monto, dias_agregados, metodo_pago) VALUES (?, ?, ?, ?, 'Wompi')",
         [empresaId, pago.eventoId, pago.montoCentavos / 100, dias]
       );
       const [upd]: any = await conn.query(SQL_EXTENDER_SUSCRIPCION, [dias, dias, empresaId]);
       if (upd.affectedRows !== 1) throw new Error("No se pudo extender la suscripción");
+
+      // Si el plan incluye Tienda en Línea ($140.000 o $160.000), activar/extender también Tienda Online atómicamente
+      if (activarTiendaConPos) {
+        await extenderTiendaOnline(conn, empresaId, dias, pago);
+      }
     }
 
     await conn.commit();
