@@ -568,6 +568,158 @@ router.get("/categorias", async (req: any, res: any) => {
   }
 });
 
+// Consulta de solo lectura: fecha de registro, número de factura y proveedor (más historial de compras)
+router.get("/:id/trazabilidad", async (req: any, res: any) => {
+  const productoId = parseInt(req.params.id, 10);
+  if (!Number.isSafeInteger(productoId) || productoId <= 0) {
+    return res.status(400).json({ error: "ID de producto inválido." });
+  }
+
+  const isSuper = req.user.role === "superadmin";
+  const promiseDb = connection.promise();
+
+  try {
+    const [prodRows]: any = isSuper
+      ? await promiseDb.query("SELECT * FROM productos WHERE id = ? LIMIT 1", [productoId])
+      : await promiseDb.query("SELECT * FROM productos WHERE id = ? AND empresa_id = ? LIMIT 1", [
+          productoId,
+          req.user.empresa_id,
+        ]);
+
+    if (!prodRows || prodRows.length === 0) {
+      return res.status(404).json({ error: "Producto no encontrado en tu inventario." });
+    }
+
+    const producto = prodRows[0];
+    const empresaObjetivo = producto.empresa_id;
+    const prodRef = producto.referencia ? String(producto.referencia).trim().toLowerCase() : "";
+    const prodNom = producto.nombre ? String(producto.nombre).trim().toLowerCase() : "";
+
+    // 1. Consultar movimientos históricos del producto en Kardex (solo lectura)
+    const [kardexRows]: any = await promiseDb.query(
+      `SELECT fecha, tipo_movimiento, motivo, referencia, usuario_nombre
+       FROM kardex
+       WHERE producto_id = ? AND empresa_id = ?
+       ORDER BY fecha ASC, id ASC`,
+      [productoId, empresaObjetivo]
+    );
+
+    // 2. Consultar facturas de compra de la empresa (solo lectura) y filtrar las que contienen el producto
+    const [facturasRows]: any = await promiseDb.query(
+      `SELECT id, proveedor, numero_factura, fecha, datos_json
+       FROM facturas_compra
+       WHERE empresa_id = ?
+       ORDER BY fecha DESC, id DESC`,
+      [empresaObjetivo]
+    );
+
+    const historialCompras: Array<{
+      id: number;
+      fecha: string | null;
+      numero_factura: string;
+      proveedor: string;
+      cantidad: number | null;
+      precio_compra: number | null;
+    }> = [];
+
+    for (const fac of facturasRows || []) {
+      let items: any[] = [];
+      try {
+        items = typeof fac.datos_json === "string" ? JSON.parse(fac.datos_json) : fac.datos_json;
+      } catch {
+        items = [];
+      }
+      if (!Array.isArray(items)) continue;
+
+      const coincidencia = items.find((item: any) => {
+        const itemId = item?.id !== undefined && item?.id !== null ? Number(item.id) : 0;
+        if (itemId > 0 && itemId === productoId) return true;
+        const itemRef = item?.referencia ? String(item.referencia).trim().toLowerCase() : "";
+        if (prodRef && itemRef && itemRef === prodRef) return true;
+        const itemNom = item?.nombre ? String(item.nombre).trim().toLowerCase() : "";
+        if (prodNom && itemNom && itemNom === prodNom) return true;
+        return false;
+      });
+
+      if (coincidencia) {
+        const cant = coincidencia.cantidad !== undefined && coincidencia.cantidad !== null ? Number(coincidencia.cantidad) : null;
+        const costoRaw = coincidencia.precio_compra ?? coincidencia.costo;
+        const costo = costoRaw !== undefined && costoRaw !== null && costoRaw !== "" && !isNaN(Number(costoRaw)) ? Number(costoRaw) : null;
+
+        historialCompras.push({
+          id: fac.id,
+          fecha: fac.fecha || null,
+          numero_factura: String(fac.numero_factura || "").trim(),
+          proveedor: String(fac.proveedor || "").trim(),
+          cantidad: Number.isFinite(cant) ? cant : null,
+          precio_compra: Number.isFinite(costo) ? costo : null,
+        });
+      }
+    }
+
+    // 3. Respaldo desde Kardex si no apareció en facturas_compra pero sí tiene entradas tipo "Compra Factura:" / "FC-"
+    let fallbackFactura: string | null = null;
+    let fallbackProveedor: string | null = null;
+    let fallbackFechaCompra: string | null = null;
+
+    if (historialCompras.length === 0 && Array.isArray(kardexRows) && kardexRows.length > 0) {
+      for (let i = kardexRows.length - 1; i >= 0; i--) {
+        const k = kardexRows[i];
+        const refK = String(k.referencia || "").trim();
+        const motK = String(k.motivo || "").trim();
+        const esCompraKardex = /^FC-/i.test(refK) || /^Compra Factura:/i.test(motK);
+        if (esCompraKardex) {
+          const numExtraido = /^FC-/i.test(refK) ? refK.replace(/^FC-/i, "").trim() : "";
+          const provExtraido = /^Compra Factura:/i.test(motK) ? motK.replace(/^Compra Factura:/i, "").trim() : "";
+          fallbackFactura = numExtraido && numExtraido.toUpperCase() !== "S/N" ? numExtraido : null;
+          fallbackProveedor = provExtraido && provExtraido.toUpperCase() !== "S/P" ? provExtraido : null;
+          fallbackFechaCompra = k.fecha || null;
+          break;
+        }
+      }
+    }
+
+    // 4. Determinar fecha de registro más temprana disponible (sin requerir columnas nuevas)
+    const fechaProductoCol = producto.fecha_registro || producto.created_at || producto.fecha_creacion || null;
+    const primeraFechaKardex = kardexRows && kardexRows.length > 0 ? kardexRows[0].fecha : null;
+    const primeraFechaCompra =
+      historialCompras.length > 0 ? historialCompras[historialCompras.length - 1].fecha : null;
+
+    const fechaRegistro = fechaProductoCol || primeraFechaKardex || primeraFechaCompra || null;
+
+    // 5. Determinar origen informativo
+    let origen = "Inventario";
+    if (historialCompras.length > 0 || fallbackFactura || fallbackProveedor) {
+      origen = "Factura de compra";
+    } else if (kardexRows && kardexRows.length > 0) {
+      const primerMotivo = String(kardexRows[0].motivo || "").toLowerCase();
+      if (primerMotivo.includes("venta rápida") || primerMotivo.includes("venta rapida")) {
+        origen = "Venta rápida";
+      } else if (primerMotivo.includes("lote")) {
+        origen = "Ingreso por lote";
+      } else if (primerMotivo.includes("registro inicial")) {
+        origen = "Registro manual";
+      }
+    }
+
+    const ultimaCompra = historialCompras[0] || null;
+
+    return res.json({
+      producto_id: productoId,
+      fecha_registro: fechaRegistro,
+      ultima_fecha_compra: ultimaCompra?.fecha || fallbackFechaCompra || null,
+      numero_factura: (ultimaCompra?.numero_factura || fallbackFactura || "") || null,
+      proveedor: (ultimaCompra?.proveedor || fallbackProveedor || "") || null,
+      origen,
+      total_compras: historialCompras.length,
+      historial_compras: historialCompras,
+    });
+  } catch (err: any) {
+    console.error("Error consultando trazabilidad del producto:", err);
+    return res.status(500).json({ error: "Error consultando trazabilidad del producto." });
+  }
+});
+
 // Registro rápido de producto para Venta Rápida desde POS (requiere permiso de venta)
 router.post("/venta-rapida", verifyPermission("venta"), async (req: any, res: any) => {
   const empresa_id = req.user.empresa_id;

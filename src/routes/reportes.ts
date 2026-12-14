@@ -755,17 +755,20 @@ router.get("/abonos-separados", (req: any, res: any) => {
   let whereClauses = ["a.empresa_id = ?"];
   let params: any[] = [empresa_id];
 
+  const startYmd = typeof startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(startDate.trim()) ? startDate.trim() : "";
+  const endYmd = typeof endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(endDate.trim()) ? endDate.trim() : "";
+
   if (cajeroId) {
     whereClauses.push("COALESCE(a.cajero_id, s.cajero_id) = ?");
     params.push(cajeroId);
   }
-  if (startDate) {
-    whereClauses.push("a.fecha_pago >= ?");
-    params.push(`${startDate} 00:00:00`);
+  if (startYmd) {
+    whereClauses.push("DATE(a.fecha_pago) >= ?");
+    params.push(startYmd);
   }
-  if (endDate) {
-    whereClauses.push("a.fecha_pago <= ?");
-    params.push(`${endDate} 23:59:59`);
+  if (endYmd) {
+    whereClauses.push("DATE(a.fecha_pago) <= ?");
+    params.push(endYmd);
   }
 
   const whereSQL = whereClauses.join(" AND ");
@@ -776,7 +779,7 @@ router.get("/abonos-separados", (req: any, res: any) => {
       COALESCE(SUM(a.monto), 0) as total_abonos,
       COUNT(a.id) as cantidad_abonos
     FROM abonos_separados a
-    LEFT JOIN separados s ON a.separado_id = s.id
+    JOIN separados s ON a.separado_id = s.id AND s.empresa_id = a.empresa_id
     WHERE ${whereSQL}
   `;
 
@@ -788,7 +791,7 @@ router.get("/abonos-separados", (req: any, res: any) => {
       COUNT(a.id) as cantidad_abonos
     FROM abonos_separados a
     LEFT JOIN cajeros c ON a.cajero_id = c.id
-    LEFT JOIN separados s ON a.separado_id = s.id
+    JOIN separados s ON a.separado_id = s.id AND s.empresa_id = a.empresa_id
     LEFT JOIN cajeros cs ON s.cajero_id = cs.id
     WHERE ${whereSQL}
     GROUP BY COALESCE(c.id, cs.id), nombre
@@ -810,7 +813,7 @@ router.get("/abonos-separados", (req: any, res: any) => {
       s.id as separado_id
     FROM abonos_separados a
     LEFT JOIN cajeros c ON a.cajero_id = c.id
-    JOIN separados s ON a.separado_id = s.id
+    JOIN separados s ON a.separado_id = s.id AND s.empresa_id = a.empresa_id
     LEFT JOIN cajeros cs ON s.cajero_id = cs.id
     LEFT JOIN clientes cl ON s.cliente_id = cl.id
     WHERE ${whereSQL}
@@ -824,7 +827,7 @@ router.get("/abonos-separados", (req: any, res: any) => {
       s.total,
       s.detalles_json
     FROM abonos_separados a
-    JOIN separados s ON a.separado_id = s.id
+    JOIN separados s ON a.separado_id = s.id AND s.empresa_id = a.empresa_id
     WHERE ${whereSQL}
   `;
 
