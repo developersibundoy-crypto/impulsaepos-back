@@ -14,6 +14,7 @@ router.get("/predicciones", verifyTokenAndTenant, async (req: any, res: any) => 
     const query = `
       SELECT 
         v.producto_id,
+        p.referencia,
         p.nombre,
         p.categoria,
         p.cantidad AS stock_actual,
@@ -25,7 +26,7 @@ router.get("/predicciones", verifyTokenAndTenant, async (req: any, res: any) => 
       JOIN facturas_venta f ON v.factura_id = f.id
       JOIN productos p ON v.producto_id = p.id
       WHERE f.empresa_id = ?
-      GROUP BY v.producto_id, p.nombre, p.categoria, p.cantidad, p.precio_venta, mes
+      GROUP BY v.producto_id, p.referencia, p.nombre, p.categoria, p.cantidad, p.precio_venta, mes
       ORDER BY mes ASC
     `;
     const [rows]: any = await promiseDb.query(query, [empresa_id]);
@@ -33,6 +34,7 @@ router.get("/predicciones", verifyTokenAndTenant, async (req: any, res: any) => 
     // 2. Procesar y normalizar los datos por producto
     const authData: Record<string, {
       id: number;
+      referencia: string;
       nombre: string;
       categoria: string;
       stock_actual: number;
@@ -42,11 +44,12 @@ router.get("/predicciones", verifyTokenAndTenant, async (req: any, res: any) => 
       total_ingresos: number;
     }> = {};
 
-    rows.forEach(row => {
-      const { producto_id, nombre, categoria, stock_actual, precio_venta, mes, total_vendido, ingresos_mes } = row;
+    rows.forEach((row: any) => {
+      const { producto_id, referencia, nombre, categoria, stock_actual, precio_venta, mes, total_vendido, ingresos_mes } = row;
       if (!authData[producto_id]) {
         authData[producto_id] = { 
-          id: producto_id, 
+          id: producto_id,
+          referencia: referencia || "",
           nombre, 
           categoria, 
           stock_actual, 
@@ -61,23 +64,93 @@ router.get("/predicciones", verifyTokenAndTenant, async (req: any, res: any) => 
       authData[producto_id].total_ingresos += Number(ingresos_mes);
     });
 
-    // 3. Obtener los últimos proveedores desde el Kardex para cada producto (Optimizado con JOIN)
-    const [auditProviders]: any = await promiseDb.query(
-      `SELECT k1.producto_id, k1.motivo 
-       FROM kardex k1
-       INNER JOIN (
-         SELECT MAX(id) as max_id 
-         FROM kardex 
-         WHERE empresa_id = ? AND tipo_movimiento IN ('ENTRADA', 'COMPRA_SERVICIO')
-         GROUP BY producto_id
-       ) k2 ON k1.id = k2.max_id`, [empresa_id]
-    );
+    // 3. Resolver el último proveedor real por producto:
+    //    Prioridad 1: facturas_compra (fuente oficial editable de compras con proveedor)
+    //    Prioridad 2: respaldo en kardex filtrado estrictamente a 'Compra Factura:%' con proveedor válido
+    //    (evita 'S/P', 'Anulación Separado: ...' y 'Registro rápido desde POS (Venta Rápida)')
+    const normalizarProveedorValido = (valor: unknown): string | null => {
+      const limpio = String(valor ?? "").trim();
+      if (!limpio) return null;
+      const upper = limpio.toUpperCase();
+      if (["S/P", "S/N", "N/A", "SIN PROVEEDOR", "NINGUNO", "DESCONOCIDO", "-"].includes(upper)) {
+        return null;
+      }
+      return limpio;
+    };
 
     const providerMap: Record<number, string> = {};
-    auditProviders.forEach((ap: any) => {
-        const prov = (ap.motivo || "").replace("Compra Factura: ", "");
-        providerMap[ap.producto_id] = prov || "Proveedor Genérico";
+    const productosPorRef = new Map<string, number>();
+    const productosPorNombre = new Map<string, number>();
+
+    Object.values(authData).forEach((p) => {
+      const refKey = String(p.referencia || "").trim().toLowerCase();
+      const nomKey = String(p.nombre || "").trim().toLowerCase();
+      if (refKey) productosPorRef.set(refKey, p.id);
+      if (nomKey) productosPorNombre.set(nomKey, p.id);
     });
+
+    // 3a. Fuente principal: facturas_compra ordenadas de más reciente a más antigua
+    const [facturasCompraRows]: any = await promiseDb.query(
+      `SELECT proveedor, datos_json
+       FROM facturas_compra
+       WHERE empresa_id = ?
+         AND proveedor IS NOT NULL
+         AND TRIM(proveedor) != ''
+       ORDER BY fecha DESC, id DESC`,
+      [empresa_id]
+    );
+
+    for (const fac of facturasCompraRows || []) {
+      const proveedorValido = normalizarProveedorValido(fac.proveedor);
+      if (!proveedorValido) continue;
+
+      let items: any[] = [];
+      try {
+        items = typeof fac.datos_json === "string" ? JSON.parse(fac.datos_json) : fac.datos_json;
+      } catch {
+        items = [];
+      }
+      if (!Array.isArray(items)) continue;
+
+      for (const item of items) {
+        const itemId = item?.id !== undefined && item?.id !== null ? Number(item.id) : 0;
+        const itemRef = item?.referencia ? String(item.referencia).trim().toLowerCase() : "";
+        const itemNom = item?.nombre ? String(item.nombre).trim().toLowerCase() : "";
+
+        let matchedProdId: number | undefined;
+        if (itemId > 0 && authData[itemId]) {
+          matchedProdId = itemId;
+        } else if (itemRef && productosPorRef.has(itemRef)) {
+          matchedProdId = productosPorRef.get(itemRef);
+        } else if (itemNom && productosPorNombre.has(itemNom)) {
+          matchedProdId = productosPorNombre.get(itemNom);
+        }
+
+        if (matchedProdId && !providerMap[matchedProdId]) {
+          providerMap[matchedProdId] = proveedorValido;
+        }
+      }
+    }
+
+    // 3b. Respaldo en kardex solo para productos que no quedaron resueltos desde facturas_compra
+    const [auditProviders]: any = await promiseDb.query(
+      `SELECT producto_id, motivo
+       FROM kardex
+       WHERE empresa_id = ?
+         AND tipo_movimiento IN ('ENTRADA', 'COMPRA_SERVICIO')
+         AND motivo LIKE 'Compra Factura:%'
+       ORDER BY id DESC`,
+      [empresa_id]
+    );
+
+    for (const ap of auditProviders || []) {
+      if (providerMap[ap.producto_id]) continue;
+      const extraido = String(ap.motivo || "").replace(/^Compra Factura:\s*/i, "");
+      const proveedorValido = normalizarProveedorValido(extraido);
+      if (proveedorValido) {
+        providerMap[ap.producto_id] = proveedorValido;
+      }
+    }
 
     // 4. Motor de Inteligencia Empresarial - Análisis Estratégico
     const recomendaciones = [];

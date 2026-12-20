@@ -578,6 +578,29 @@ router.get("/:id/trazabilidad", async (req: any, res: any) => {
   const isSuper = req.user.role === "superadmin";
   const promiseDb = connection.promise();
 
+  const normalizarTexto = (val: unknown): string =>
+    String(val ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+
+  const normalizarProveedor = (val: unknown): string | null => {
+    const limpio = String(val ?? "").trim();
+    if (!limpio) return null;
+    const upper = limpio.toUpperCase();
+    if (["S/P", "S/N", "N/A", "SIN PROVEEDOR", "NINGUNO", "DESCONOCIDO", "-"].includes(upper)) {
+      return null;
+    }
+    return limpio;
+  };
+
+  const normalizarFactura = (val: unknown): string | null => {
+    const limpio = String(val ?? "").trim();
+    if (!limpio) return null;
+    const upper = limpio.toUpperCase();
+    if (["S/N", "N/A", "SIN FACTURA", "NINGUNA", "-"].includes(upper)) {
+      return null;
+    }
+    return limpio;
+  };
+
   try {
     const [prodRows]: any = isSuper
       ? await promiseDb.query("SELECT * FROM productos WHERE id = ? LIMIT 1", [productoId])
@@ -592,8 +615,7 @@ router.get("/:id/trazabilidad", async (req: any, res: any) => {
 
     const producto = prodRows[0];
     const empresaObjetivo = producto.empresa_id;
-    const prodRef = producto.referencia ? String(producto.referencia).trim().toLowerCase() : "";
-    const prodNom = producto.nombre ? String(producto.nombre).trim().toLowerCase() : "";
+    const prodNom = normalizarTexto(producto.nombre);
 
     // 1. Consultar movimientos históricos del producto en Kardex (solo lectura)
     const [kardexRows]: any = await promiseDb.query(
@@ -604,7 +626,38 @@ router.get("/:id/trazabilidad", async (req: any, res: any) => {
       [productoId, empresaObjetivo]
     );
 
-    // 2. Consultar facturas de compra de la empresa (solo lectura) y filtrar las que contienen el producto
+    // Recolectar referencias conocidas (actual + referencias históricas registradas en kardex al inyectar)
+    const referenciasConocidas = new Set<string>();
+    const prodRefActual = normalizarTexto(producto.referencia);
+    if (prodRefActual) referenciasConocidas.add(prodRefActual);
+
+    for (const k of kardexRows || []) {
+      const refKRaw = String(k.referencia || "").trim();
+      const refKNorm = normalizarTexto(refKRaw);
+      if (
+        refKNorm &&
+        !/^fc-/i.test(refKRaw) &&
+        !["lote-batch", "s/ref", "s/r", "n/a", "s/n"].includes(refKNorm)
+      ) {
+        referenciasConocidas.add(refKNorm);
+      }
+    }
+
+    const coincideItemConProducto = (item: any): boolean => {
+      if (!item || typeof item !== "object") return false;
+      const itemId = item.id !== undefined && item.id !== null ? Number(item.id) : 0;
+      const itemProdId = item.producto_id !== undefined && item.producto_id !== null ? Number(item.producto_id) : 0;
+      if ((itemId > 0 && itemId === productoId) || (itemProdId > 0 && itemProdId === productoId)) {
+        return true;
+      }
+      const itemRef = normalizarTexto(item.referencia || item.codigo || item.sku);
+      if (itemRef && referenciasConocidas.has(itemRef)) return true;
+      const itemNom = normalizarTexto(item.nombre || item.producto || item.descripcion);
+      if (prodNom && itemNom && itemNom === prodNom) return true;
+      return false;
+    };
+
+    // 2. Consultar facturas de compra de la empresa (solo lectura)
     const [facturasRows]: any = await promiseDb.query(
       `SELECT id, proveedor, numero_factura, fecha, datos_json
        FROM facturas_compra
@@ -631,16 +684,7 @@ router.get("/:id/trazabilidad", async (req: any, res: any) => {
       }
       if (!Array.isArray(items)) continue;
 
-      const coincidencia = items.find((item: any) => {
-        const itemId = item?.id !== undefined && item?.id !== null ? Number(item.id) : 0;
-        if (itemId > 0 && itemId === productoId) return true;
-        const itemRef = item?.referencia ? String(item.referencia).trim().toLowerCase() : "";
-        if (prodRef && itemRef && itemRef === prodRef) return true;
-        const itemNom = item?.nombre ? String(item.nombre).trim().toLowerCase() : "";
-        if (prodNom && itemNom && itemNom === prodNom) return true;
-        return false;
-      });
-
+      const coincidencia = items.find(coincideItemConProducto);
       if (coincidencia) {
         const cant = coincidencia.cantidad !== undefined && coincidencia.cantidad !== null ? Number(coincidencia.cantidad) : null;
         const costoRaw = coincidencia.precio_compra ?? coincidencia.costo;
@@ -649,41 +693,114 @@ router.get("/:id/trazabilidad", async (req: any, res: any) => {
         historialCompras.push({
           id: fac.id,
           fecha: fac.fecha || null,
-          numero_factura: String(fac.numero_factura || "").trim(),
-          proveedor: String(fac.proveedor || "").trim(),
+          numero_factura: normalizarFactura(fac.numero_factura) || "",
+          proveedor: normalizarProveedor(fac.proveedor) || "",
           cantidad: Number.isFinite(cant) ? cant : null,
           precio_compra: Number.isFinite(costo) ? costo : null,
         });
       }
     }
 
-    // 3. Respaldo desde Kardex si no apareció en facturas_compra pero sí tiene entradas tipo "Compra Factura:" / "FC-"
+    // 2b. Consultar borradores de compra activos (facturas_borrador) por si el producto ingresó en borrador sin cerrar factura
+    const historialBorradores: Array<{
+      id: number;
+      fecha: string | null;
+      numero_factura: string;
+      proveedor: string;
+      cantidad: number | null;
+      precio_compra: number | null;
+    }> = [];
+
+    try {
+      const [borradoresRows]: any = await promiseDb.query(
+        `SELECT id, proveedor, numero_factura, fecha, datos_json
+         FROM facturas_borrador
+         WHERE empresa_id = ?
+         ORDER BY fecha DESC, id DESC`,
+        [empresaObjetivo]
+      );
+
+      for (const bor of borradoresRows || []) {
+        let items: any[] = [];
+        try {
+          items = typeof bor.datos_json === "string" ? JSON.parse(bor.datos_json) : bor.datos_json;
+        } catch {
+          items = [];
+        }
+        if (!Array.isArray(items)) continue;
+
+        const coincidencia = items.find(coincideItemConProducto);
+        if (coincidencia) {
+          const cant = coincidencia.cantidad !== undefined && coincidencia.cantidad !== null ? Number(coincidencia.cantidad) : null;
+          const costoRaw = coincidencia.precio_compra ?? coincidencia.costo;
+          const costo = costoRaw !== undefined && costoRaw !== null && costoRaw !== "" && !isNaN(Number(costoRaw)) ? Number(costoRaw) : null;
+          const numFac = normalizarFactura(bor.numero_factura);
+
+          historialBorradores.push({
+            id: -Math.abs(Number(bor.id) || 1),
+            fecha: bor.fecha || null,
+            numero_factura: numFac ? `${numFac} (Borrador)` : "Borrador sin N°",
+            proveedor: normalizarProveedor(bor.proveedor) || "",
+            cantidad: Number.isFinite(cant) ? cant : null,
+            precio_compra: Number.isFinite(costo) ? costo : null,
+          });
+        }
+      }
+    } catch {
+      // Si la tabla facturas_borrador no existe en algún entorno, continuar sin error
+    }
+
+    // 3. Respaldo desde Kardex buscando el último registro válido de factura y proveedor (sin detenerse en S/P o S/N)
     let fallbackFactura: string | null = null;
     let fallbackProveedor: string | null = null;
     let fallbackFechaCompra: string | null = null;
 
-    if (historialCompras.length === 0 && Array.isArray(kardexRows) && kardexRows.length > 0) {
+    if (Array.isArray(kardexRows) && kardexRows.length > 0) {
       for (let i = kardexRows.length - 1; i >= 0; i--) {
         const k = kardexRows[i];
         const refK = String(k.referencia || "").trim();
         const motK = String(k.motivo || "").trim();
-        const esCompraKardex = /^FC-/i.test(refK) || /^Compra Factura:/i.test(motK);
-        if (esCompraKardex) {
-          const numExtraido = /^FC-/i.test(refK) ? refK.replace(/^FC-/i, "").trim() : "";
-          const provExtraido = /^Compra Factura:/i.test(motK) ? motK.replace(/^Compra Factura:/i, "").trim() : "";
-          fallbackFactura = numExtraido && numExtraido.toUpperCase() !== "S/N" ? numExtraido : null;
-          fallbackProveedor = provExtraido && provExtraido.toUpperCase() !== "S/P" ? provExtraido : null;
-          fallbackFechaCompra = k.fecha || null;
-          break;
+
+        if (!fallbackFactura && /^FC-/i.test(refK)) {
+          const numExtraido = normalizarFactura(refK.replace(/^FC-/i, ""));
+          if (numExtraido) {
+            fallbackFactura = numExtraido;
+            if (!fallbackFechaCompra) fallbackFechaCompra = k.fecha || null;
+          }
         }
+        if (!fallbackProveedor && /^Compra Factura:/i.test(motK)) {
+          const provExtraido = normalizarProveedor(motK.replace(/^Compra Factura:\s*/i, ""));
+          if (provExtraido) {
+            fallbackProveedor = provExtraido;
+            if (!fallbackFechaCompra) fallbackFechaCompra = k.fecha || null;
+          }
+        }
+        if (fallbackFactura && fallbackProveedor) break;
       }
     }
+
+    // Combinar historial priorizando facturas cerradas y luego borradores si aplica
+    const historialTotal = [...historialCompras, ...historialBorradores];
+
+    // Resolver el último proveedor y número de factura válidos en orden de prioridad
+    const proveedorResuelto =
+      historialCompras.find((c) => Boolean(c.proveedor))?.proveedor ||
+      historialBorradores.find((b) => Boolean(b.proveedor))?.proveedor ||
+      fallbackProveedor ||
+      normalizarProveedor(producto.proveedor) ||
+      null;
+
+    const facturaResuelta =
+      historialCompras.find((c) => Boolean(c.numero_factura))?.numero_factura ||
+      historialBorradores.find((b) => Boolean(b.numero_factura))?.numero_factura ||
+      fallbackFactura ||
+      null;
 
     // 4. Determinar fecha de registro más temprana disponible (sin requerir columnas nuevas)
     const fechaProductoCol = producto.fecha_registro || producto.created_at || producto.fecha_creacion || null;
     const primeraFechaKardex = kardexRows && kardexRows.length > 0 ? kardexRows[0].fecha : null;
     const primeraFechaCompra =
-      historialCompras.length > 0 ? historialCompras[historialCompras.length - 1].fecha : null;
+      historialTotal.length > 0 ? historialTotal[historialTotal.length - 1].fecha : null;
 
     const fechaRegistro = fechaProductoCol || primeraFechaKardex || primeraFechaCompra || null;
 
@@ -691,10 +808,14 @@ router.get("/:id/trazabilidad", async (req: any, res: any) => {
     let origen = "Inventario";
     if (historialCompras.length > 0 || fallbackFactura || fallbackProveedor) {
       origen = "Factura de compra";
+    } else if (historialBorradores.length > 0) {
+      origen = "Borrador de compra";
     } else if (kardexRows && kardexRows.length > 0) {
       const primerMotivo = String(kardexRows[0].motivo || "").toLowerCase();
       if (primerMotivo.includes("venta rápida") || primerMotivo.includes("venta rapida")) {
         origen = "Venta rápida";
+      } else if (primerMotivo.includes("borrador")) {
+        origen = "Ingreso por borrador";
       } else if (primerMotivo.includes("lote")) {
         origen = "Ingreso por lote";
       } else if (primerMotivo.includes("registro inicial")) {
@@ -702,17 +823,17 @@ router.get("/:id/trazabilidad", async (req: any, res: any) => {
       }
     }
 
-    const ultimaCompra = historialCompras[0] || null;
+    const ultimaCompra = historialTotal[0] || null;
 
     return res.json({
       producto_id: productoId,
       fecha_registro: fechaRegistro,
       ultima_fecha_compra: ultimaCompra?.fecha || fallbackFechaCompra || null,
-      numero_factura: (ultimaCompra?.numero_factura || fallbackFactura || "") || null,
-      proveedor: (ultimaCompra?.proveedor || fallbackProveedor || "") || null,
+      numero_factura: facturaResuelta,
+      proveedor: proveedorResuelto,
       origen,
-      total_compras: historialCompras.length,
-      historial_compras: historialCompras,
+      total_compras: historialTotal.length,
+      historial_compras: historialTotal,
     });
   } catch (err: any) {
     console.error("Error consultando trazabilidad del producto:", err);
