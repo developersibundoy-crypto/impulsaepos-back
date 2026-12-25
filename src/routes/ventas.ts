@@ -636,6 +636,12 @@ router.post("/cambio-producto", verifyPermission("venta"), async (req: any, res:
     return res.status(400).json({ error: "Datos incompletos para procesar el cambio." });
   }
 
+  const valorNuevoRaw = Number(valor_nuevo);
+  if (!Number.isFinite(valorNuevoRaw) || valorNuevoRaw < 0) {
+    return res.status(400).json({ error: "El nuevo valor entregado debe ser un valor numérico mayor o igual a cero." });
+  }
+  const valorNuevoNum = Math.round(valorNuevoRaw * 100) / 100;
+
   const promisePool = pool.promise();
   let conn;
 
@@ -665,29 +671,30 @@ router.post("/cambio-producto", verifyPermission("venta"), async (req: any, res:
       throw new Error("El producto devuelto no pertenece a esta factura.");
     }
 
-    // 3. Reemplazar el producto en la factura: actualizar la fila en `ventas` con nueva cantidad y precio
-    await conn.query(
-      "UPDATE ventas SET producto_id = ?, cantidad = ?, precio_unitario = ?, costo_unitario = (SELECT COALESCE(precio_compra, 0) FROM productos WHERE id = ?) WHERE id = ? AND empresa_id = ?",
-      [producto_nuevo_id, cantidad_nueva, valor_nuevo, producto_nuevo_id, ventaDetalle[0].id, empresa_id]
-    );
+    const cantDev = Number(cantidad_devuelta) || 1;
+    const cantNue = Number(cantidad_nueva) || 1;
+    const valorOriginalReal = parseFloat(ventaDetalle[0].precio_unitario) || 0;
+    const deltaCentavos = Math.round(cantNue * centavos(valorNuevoNum)) - Math.round(cantDev * centavos(valorOriginalReal));
+    const diferenciaFinal = deltaCentavos / 100;
 
-    // 4. Actualizar el total de la factura y los importes de pago correspondientes
-    const cantDev = parseFloat(cantidad_devuelta) || 1;
-    const cantNue = parseFloat(cantidad_nueva) || 1;
-    const totalDevuelto = cantDev * (parseFloat(ventaDetalle[0].precio_unitario) || 0);
-    const totalNuevo = cantNue * (parseFloat(valor_nuevo) || 0);
-    const diferenciaCalculada = totalNuevo - totalDevuelto;
-    let diferenciaFinal = saldo_adicional !== undefined && saldo_adicional !== null && !isNaN(Number(saldo_adicional))
-      ? parseFloat(saldo_adicional)
-      : diferenciaCalculada;
+    if (saldo_adicional !== undefined && saldo_adicional !== null && String(saldo_adicional).trim() !== "") {
+      if (centavos(saldo_adicional) !== deltaCentavos) {
+        throw new Error("El ajuste monetario no coincide con el valor de los productos.");
+      }
+    }
+
     if (factura[0].es_separado) {
       if (!['Efectivo', 'Transferencia', 'Tarjeta', 'Addi', 'Sistecredito'].includes(metodo_pago)) throw new Error('Indique el medio real del ajuste de separado');
       if (!Number.isSafeInteger(cantDev) || !Number.isSafeInteger(cantNue) || cantDev <= 0 || cantNue <= 0 || cantDev !== Number(ventaDetalle[0].cantidad)) throw new Error('El cambio de separado debe reemplazar la cantidad completa de la línea');
-      const deltaCentavos = cantNue * centavos(valor_nuevo) - cantDev * centavos(ventaDetalle[0].precio_unitario);
-      if (saldo_adicional !== undefined && saldo_adicional !== null && centavos(saldo_adicional) !== deltaCentavos) throw new Error('El ajuste monetario no coincide con los productos');
-      diferenciaFinal = deltaCentavos / 100;
     }
 
+    // 3. Reemplazar el producto en la factura: actualizar la fila en `ventas` con nueva cantidad y precio (con descuento/manual)
+    await conn.query(
+      "UPDATE ventas SET producto_id = ?, cantidad = ?, precio_unitario = ?, costo_unitario = (SELECT COALESCE(precio_compra, 0) FROM productos WHERE id = ?) WHERE id = ? AND empresa_id = ?",
+      [producto_nuevo_id, cantNue, valorNuevoNum, producto_nuevo_id, ventaDetalle[0].id, empresa_id]
+    );
+
+    // 4. Actualizar el total de la factura y los importes de pago correspondientes
     if (diferenciaFinal !== 0) {
       const esTransferencia = metodo_pago === 'Transferencia' || metodo_pago === 'Tarjeta' || metodo_pago === 'Addi' || metodo_pago === 'Sistecredito';
       if (esTransferencia) {
@@ -711,15 +718,15 @@ router.post("/cambio-producto", verifyPermission("venta"), async (req: any, res:
     
     if (pDevueltoData.length > 0 && !pDevueltoData[0].es_servicio) {
       const stockAntesD = pDevueltoData[0].cantidad;
-      await conn.query("UPDATE productos SET cantidad = cantidad + ? WHERE id = ? AND empresa_id = ?", [cantidad_devuelta, producto_devuelto_id, empresa_id]);
+      await conn.query("UPDATE productos SET cantidad = cantidad + ? WHERE id = ? AND empresa_id = ?", [cantDev, producto_devuelto_id, empresa_id]);
       
       await conn.query(
         "INSERT INTO kardex (producto_id, empresa_id, tipo_movimiento, cantidad_antes, cantidad_modificada, cantidad_despues, motivo, usuario_nombre, referencia) VALUES (?, ?, 'ENTRADA_CAMBIO', ?, ?, ?, ?, ?, ?)",
-        [producto_devuelto_id, empresa_id, stockAntesD, cantidad_devuelta, stockAntesD + cantidad_devuelta, `Devolución por cambio. Factura: ${factura_id}`, usuario_nombre, `FCAMBIO-${factura_id}`]
+        [producto_devuelto_id, empresa_id, stockAntesD, cantDev, stockAntesD + cantDev, `Devolución por cambio. Factura: ${factura_id}`, usuario_nombre, `FCAMBIO-${factura_id}`]
       );
     }
 
-    // 4. Consultar y disminuir stock del producto nuevo
+    // 6. Consultar y disminuir stock del producto nuevo
     const [pNuevoData]: any = await conn.query(
       "SELECT cantidad, es_servicio, permitir_venta_negativa, nombre FROM productos WHERE id = ? AND empresa_id = ? FOR UPDATE", 
       [producto_nuevo_id, empresa_id]
@@ -739,24 +746,24 @@ router.post("/cambio-producto", verifyPermission("venta"), async (req: any, res:
       const permitirNegativoProd = !!pNuevoData[0].permitir_venta_negativa;
       const stockAntesN = pNuevoData[0].cantidad;
 
-      if (!permitirNegativoGlobal && !permitirNegativoProd && stockAntesN < cantidad_nueva) {
+      if (!permitirNegativoGlobal && !permitirNegativoProd && stockAntesN < cantNue) {
         throw new Error(`Stock insuficiente para: ${pNuevoData[0].nombre}. Disponible: ${stockAntesN}`);
       }
 
-      await conn.query("UPDATE productos SET cantidad = cantidad - ? WHERE id = ? AND empresa_id = ?", [cantidad_nueva, producto_nuevo_id, empresa_id]);
+      await conn.query("UPDATE productos SET cantidad = cantidad - ? WHERE id = ? AND empresa_id = ?", [cantNue, producto_nuevo_id, empresa_id]);
       
       await conn.query(
         "INSERT INTO kardex (producto_id, empresa_id, tipo_movimiento, cantidad_antes, cantidad_modificada, cantidad_despues, motivo, usuario_nombre, referencia) VALUES (?, ?, 'SALIDA_CAMBIO', ?, ?, ?, ?, ?, ?)",
-        [producto_nuevo_id, empresa_id, stockAntesN, -cantidad_nueva, stockAntesN - cantidad_nueva, `Entrega por cambio. Factura: ${factura_id}`, usuario_nombre, `FCAMBIO-${factura_id}`]
+        [producto_nuevo_id, empresa_id, stockAntesN, -cantNue, stockAntesN - cantNue, `Entrega por cambio. Factura: ${factura_id}`, usuario_nombre, `FCAMBIO-${factura_id}`]
       );
     }
 
-    // 5. Registrar el cambio
+    // 7. Registrar el cambio con los valores exactos validados en servidor
     await conn.query(
       `INSERT INTO cambios_factura 
       (empresa_id, factura_original_id, cajero_id, producto_devuelto_id, producto_nuevo_id, cantidad_devuelta, cantidad_nueva, valor_original, valor_nuevo, saldo_adicional, metodo_pago) 
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [empresa_id, factura_id, cId, producto_devuelto_id, producto_nuevo_id, cantidad_devuelta, cantidad_nueva, valor_original, valor_nuevo, factura[0].es_separado ? diferenciaFinal : saldo_adicional, metodo_pago || 'Efectivo']
+      [empresa_id, factura_id, cId, producto_devuelto_id, producto_nuevo_id, cantDev, cantNue, valorOriginalReal, valorNuevoNum, diferenciaFinal, metodo_pago || 'Efectivo']
     );
 
     await conn.commit();

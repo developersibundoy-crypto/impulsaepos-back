@@ -66,6 +66,21 @@ router.get("/dashboard", (req: any, res: any) => {
     whereCambios.push("c.fecha <= ?");
     paramsCambios.push(`${endDate} 23:59:59`);
   }
+
+  // Evitar doble conteo: si la factura original ya cayó dentro del mismo rango consultado,
+  // su nuevo valor (ya con descuento/ajuste) está sumado en facturas_venta/ventas.
+  if (startDate && endDate) {
+    whereCambios.push("(fv_orig.id IS NULL OR fv_orig.fecha < ? OR fv_orig.fecha > ?)");
+    paramsCambios.push(`${startDate} 00:00:00`, `${endDate} 23:59:59`);
+  } else if (startDate) {
+    whereCambios.push("(fv_orig.id IS NULL OR fv_orig.fecha < ?)");
+    paramsCambios.push(`${startDate} 00:00:00`);
+  } else if (endDate) {
+    whereCambios.push("(fv_orig.id IS NULL OR fv_orig.fecha > ?)");
+    paramsCambios.push(`${endDate} 23:59:59`);
+  } else {
+    whereCambios.push("fv_orig.id IS NULL");
+  }
   if (tipo_factura === "POS") {
     whereClauses.push("f.tipo_factura = 'POS'");
   } else if (tipo_factura === "ELECTRONICA") {
@@ -77,7 +92,7 @@ router.get("/dashboard", (req: any, res: any) => {
 
   const q1 = `
     SELECT 
-      COALESCE(SUM(factura_total), 0) + (SELECT COALESCE(SUM(c.saldo_adicional), 0) FROM cambios_factura c LEFT JOIN productos p ON c.producto_nuevo_id = p.id WHERE ${whereSQLCambios} AND c.saldo_adicional > 0) as total_ingresos, 
+      COALESCE(SUM(factura_total), 0) + (SELECT COALESCE(SUM(c.saldo_adicional), 0) FROM cambios_factura c LEFT JOIN facturas_venta fv_orig ON fv_orig.id = c.factura_original_id AND fv_orig.empresa_id = c.empresa_id LEFT JOIN productos p ON c.producto_nuevo_id = p.id WHERE ${whereSQLCambios} AND c.saldo_adicional > 0) as total_ingresos, 
       COALESCE(SUM(factura_utilidad), 0) as total_utilidad_global,
       COALESCE(SUM(factura_iva), 0) as total_iva,
       COUNT(DISTINCT CONCAT(tipo_factura, '-', factura_id)) as total_ventas 
@@ -139,7 +154,7 @@ router.get("/dashboard", (req: any, res: any) => {
            COALESCE(SUM(v.cantidad * (v.precio_unitario - COALESCE(NULLIF(v.costo_unitario, 0), p.precio_compra, 0))), 0) as total_utilidad
     FROM cajeros c
     LEFT JOIN (
-      SELECT c.cajero_id, COALESCE(SUM(c.saldo_adicional), 0) as extra_recaudado FROM cambios_factura c LEFT JOIN productos p ON c.producto_nuevo_id = p.id WHERE ${whereSQLCambios} AND c.saldo_adicional > 0 GROUP BY c.cajero_id
+      SELECT c.cajero_id, COALESCE(SUM(c.saldo_adicional), 0) as extra_recaudado FROM cambios_factura c LEFT JOIN facturas_venta fv_orig ON fv_orig.id = c.factura_original_id AND fv_orig.empresa_id = c.empresa_id LEFT JOIN productos p ON c.producto_nuevo_id = p.id WHERE ${whereSQLCambios} AND c.saldo_adicional > 0 GROUP BY c.cajero_id
     ) cf ON c.id = cf.cajero_id
     JOIN (
       SELECT id, fecha, empresa_id, cajero_id, cliente_id, total, metodo_pago, pago_efectivo, pago_transferencia, 'POS' AS tipo_factura FROM facturas_venta
@@ -224,12 +239,12 @@ router.get("/categorias-vendidas", (req: any, res: any) => {
     params.push(es_servicio === 'true' || es_servicio === '1' ? 1 : 0);
   }
   if (startDate) {
-    whereClauses.push("f.fecha >= ?");
-    params.push(`${startDate} 00:00:00`);
+    whereClauses.push("DATE(f.fecha) >= ?");
+    params.push(startDate);
   }
   if (endDate) {
-    whereClauses.push("f.fecha <= ?");
-    params.push(`${endDate} 23:59:59`);
+    whereClauses.push("DATE(f.fecha) <= ?");
+    params.push(endDate);
   }
   if (tipo_factura === "POS") {
     whereClauses.push("f.tipo_factura = 'POS'");
@@ -240,7 +255,7 @@ router.get("/categorias-vendidas", (req: any, res: any) => {
   const whereSQL = whereClauses.join(" AND ");
 
   const query = `
-    SELECT DISTINCT p.categoria
+    SELECT DISTINCT TRIM(p.categoria) as categoria
     FROM productos p
     JOIN (
       SELECT factura_id, producto_id, 'POS' AS tipo_factura FROM ventas
@@ -281,7 +296,7 @@ router.get("/productos-vendidos", (req: any, res: any) => {
     params.push(cajeroId);
   }
   if (categoria) {
-    whereClauses.push("p.categoria = ?");
+    whereClauses.push("TRIM(p.categoria) = ?");
     params.push(categoria);
   }
   if (es_servicio !== undefined && es_servicio !== "") {
@@ -289,12 +304,12 @@ router.get("/productos-vendidos", (req: any, res: any) => {
     params.push(es_servicio === 'true' || es_servicio === '1' ? 1 : 0);
   }
   if (startDate) {
-    whereClauses.push("f.fecha >= ?");
-    params.push(`${startDate} 00:00:00`);
+    whereClauses.push("DATE(f.fecha) >= ?");
+    params.push(startDate);
   }
   if (endDate) {
-    whereClauses.push("f.fecha <= ?");
-    params.push(`${endDate} 23:59:59`);
+    whereClauses.push("DATE(f.fecha) <= ?");
+    params.push(endDate);
   }
   if (tipo_factura === "POS") {
     whereClauses.push("f.tipo_factura = 'POS'");
@@ -310,9 +325,9 @@ router.get("/productos-vendidos", (req: any, res: any) => {
       v.id as venta_id,
       f.id as factura_id,
       f.fecha,
-      c.nombre as cajero,
+      COALESCE(c.nombre, 'Admin / General') as cajero,
       p.nombre as producto,
-      p.categoria as categoria,
+      COALESCE(NULLIF(TRIM(p.categoria), ''), 'Sin Categoría') as categoria,
       v.cantidad,
       v.precio_unitario,
       v.comision,
@@ -334,7 +349,7 @@ router.get("/productos-vendidos", (req: any, res: any) => {
       SELECT id, fecha_emision AS fecha, empresa_id, cajero_id, cliente_id, 'ELECTRONICA' AS tipo_factura, prefijo, consecutivo FROM facturas_electronicas
     ) f ON v.factura_id = f.id AND v.tipo_factura = f.tipo_factura
     JOIN productos p ON v.producto_id = p.id
-    JOIN cajeros c ON f.cajero_id = c.id
+    LEFT JOIN cajeros c ON f.cajero_id = c.id
     LEFT JOIN clientes cl ON f.cliente_id = cl.id
     WHERE ${whereSQL}
     ORDER BY f.fecha DESC
@@ -451,16 +466,16 @@ router.get("/exportar-excel", (req: any, res: any) => {
     params.push(cajeroId);
   }
   if (categoria) {
-    whereClauses.push("p.categoria = ?");
+    whereClauses.push("TRIM(p.categoria) = ?");
     params.push(categoria);
   }
   if (startDate) {
-    whereClauses.push("f.fecha >= ?");
-    params.push(`${startDate} 00:00:00`);
+    whereClauses.push("DATE(f.fecha) >= ?");
+    params.push(startDate);
   }
   if (endDate) {
-    whereClauses.push("f.fecha <= ?");
-    params.push(`${endDate} 23:59:59`);
+    whereClauses.push("DATE(f.fecha) <= ?");
+    params.push(endDate);
   }
   if (tipo_factura === "POS") {
     whereClauses.push("f.tipo_factura = 'POS'");
@@ -474,10 +489,10 @@ router.get("/exportar-excel", (req: any, res: any) => {
     SELECT 
       f.id as FACTURA,
       DATE_FORMAT(f.fecha, '%Y-%m-%d %H:%i') as FECHA,
-      c.nombre as CAJERO,
+      COALESCE(c.nombre, 'Admin / General') as CAJERO,
       p.nombre as PRODUCTO,
       IF(f.cliente_id = 1, 'Mostrador / General', cl.nombre) as CLIENTE,
-      p.categoria as CATEGORIA,
+      COALESCE(NULLIF(TRIM(p.categoria), ''), 'Sin Categoría') as CATEGORIA,
       v.cantidad as CANTIDAD,
       v.precio_unitario as PRECIO_U,
       v.comision as COMISION,
@@ -495,7 +510,7 @@ router.get("/exportar-excel", (req: any, res: any) => {
       SELECT id, fecha_emision AS fecha, empresa_id, cajero_id, cliente_id, 'ELECTRONICA' AS tipo_factura FROM facturas_electronicas
     ) f ON v.factura_id = f.id AND v.tipo_factura = f.tipo_factura
     JOIN productos p ON v.producto_id = p.id
-    JOIN cajeros c ON f.cajero_id = c.id
+    LEFT JOIN cajeros c ON f.cajero_id = c.id
     LEFT JOIN clientes cl ON f.cliente_id = cl.id
     WHERE ${whereSQL}
     ORDER BY f.fecha DESC
@@ -890,6 +905,69 @@ router.get("/abonos-separados", (req: any, res: any) => {
       console.error("Error Abonos Separados Report:", err);
       res.status(500).json({ error: "Error obteniendo reporte de abonos" });
     });
+});
+
+// --- CONSULTA DE CAMBIOS DE PRODUCTO DEL PERIODO (para cuadre exacto sin doble conteo) ---
+router.get("/cambios-factura", async (req: any, res: any) => {
+  const empresa_id = req.user.empresa_id;
+  const { cajeroId, startDate, endDate } = req.query;
+
+  const startYmd = typeof startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(startDate.trim()) ? startDate.trim() : "";
+  const endYmd = typeof endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(endDate.trim()) ? endDate.trim() : "";
+
+  const whereClauses: string[] = ["cf.empresa_id = ?"];
+  const params: any[] = [empresa_id];
+
+  if (cajeroId) {
+    whereClauses.push("cf.cajero_id = ?");
+    params.push(cajeroId);
+  }
+  if (startYmd) {
+    whereClauses.push("DATE(cf.fecha) >= ?");
+    params.push(startYmd);
+  }
+  if (endYmd) {
+    whereClauses.push("DATE(cf.fecha) <= ?");
+    params.push(endYmd);
+  }
+
+  try {
+    const [rows]: any = await connection.promise().query(
+      `SELECT
+        cf.id,
+        cf.factura_original_id,
+        cf.cajero_id,
+        cf.producto_devuelto_id,
+        cf.producto_nuevo_id,
+        cf.cantidad_devuelta,
+        cf.cantidad_nueva,
+        cf.valor_original,
+        cf.valor_nuevo,
+        cf.saldo_adicional,
+        cf.metodo_pago,
+        cf.fecha,
+        fv.fecha AS fecha_factura_original,
+        fv.metodo_pago AS metodo_factura_original,
+        COALESCE(caj.nombre, 'General') AS cajero,
+        COALESCE(cl.nombre, 'Cliente Mostrador') AS cliente,
+        pd.nombre AS producto_devuelto_nombre,
+        pn.nombre AS producto_nuevo_nombre
+       FROM cambios_factura cf
+       LEFT JOIN facturas_venta fv ON fv.id = cf.factura_original_id AND fv.empresa_id = cf.empresa_id
+       LEFT JOIN cajeros caj ON caj.id = cf.cajero_id
+       LEFT JOIN clientes cl ON cl.id = fv.cliente_id
+       LEFT JOIN productos pd ON pd.id = cf.producto_devuelto_id
+       LEFT JOIN productos pn ON pn.id = cf.producto_nuevo_id
+       WHERE ${whereClauses.join(" AND ")}
+       ORDER BY cf.fecha DESC, cf.id DESC`,
+      params
+    );
+
+    return res.json(Array.isArray(rows) ? rows : []);
+  } catch (err: any) {
+    console.error("Error consultando cambios_factura:", err);
+    return res.status(500).json({ error: "Error consultando cambios de producto." });
+  }
 });
 
 export default router;

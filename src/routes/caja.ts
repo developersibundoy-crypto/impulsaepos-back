@@ -61,22 +61,24 @@ function getQueryVentas(empresa_id: any, cajero_id: any, fecha_apertura: any) {
 
       SELECT 
         'CAMBIO_FACTURA' as tipo_origen,
-        saldo_adicional as total_bruto,
-        IF(metodo_pago = 'Efectivo', saldo_adicional, 0) as efectivo,
-        IF(metodo_pago != 'Efectivo', saldo_adicional, 0) as transferencia,
-        metodo_pago,
-        fecha,
-        cajero_id,
-        empresa_id
-      FROM cambios_factura
-      WHERE saldo_adicional > 0
+        cf.saldo_adicional as total_bruto,
+        IF(cf.metodo_pago = 'Efectivo', cf.saldo_adicional, 0) as efectivo,
+        IF(cf.metodo_pago != 'Efectivo', cf.saldo_adicional, 0) as transferencia,
+        cf.metodo_pago,
+        cf.fecha,
+        cf.cajero_id,
+        cf.empresa_id
+      FROM cambios_factura cf
+      LEFT JOIN facturas_venta fv ON fv.id = cf.factura_original_id AND fv.empresa_id = cf.empresa_id
+      WHERE cf.saldo_adicional > 0
+        AND (fv.id IS NULL OR fv.fecha < ?)
     ) AS todas_ventas
     WHERE empresa_id = ? 
       ${cajero_id ? "AND (cajero_id = ? OR cajero_id IS NULL)" : ""}
       AND fecha >= ?
   `;
 
-  const params = cajero_id ? [empresa_id, cajero_id, fecha_apertura] : [empresa_id, fecha_apertura];
+  const params = cajero_id ? [fecha_apertura, empresa_id, cajero_id, fecha_apertura] : [fecha_apertura, empresa_id, fecha_apertura];
   return { sql, params };
 }
 
